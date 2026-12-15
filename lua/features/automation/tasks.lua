@@ -9,53 +9,19 @@ return {
       -- Register custom component
       require 'overseer.component.my_component.init'
 
-      -- Add hooks to run templates in headless nvim to prevent main thread being slow
-      require('overseer').add_template_hook({}, function(task_defn, util)
-        local raw_cmd = task_defn.cmd
-        if not raw_cmd then
-          return
-        end
-
-        -- Combine task_defn.cmd and task_defn.args into a single list
-        local full_cmd_list = {}
-
-        if type(raw_cmd) == 'string' then
-          table.insert(full_cmd_list, raw_cmd)
-        elseif type(raw_cmd) == 'table' then
-          for _, v in ipairs(raw_cmd) do
-            table.insert(full_cmd_list, v)
+      -- Wrap Task.new so every task (templates, OverseerShell, and direct new_task calls) runs in headless nvim
+      local Task = require 'overseer.task'
+      if not Task._headless_wrapped then
+        local original_task_new = Task.new
+        Task._headless_wrapped = true
+        ---@diagnostic disable-next-line: duplicate-set-field
+        Task.new = function(opts)
+          if type(opts) == 'table' and opts.metadata and opts.metadata._noop then
+            return nil
           end
+          return original_task_new(require('utils.nvim').wrap_cmd_in_headless_nvim(opts))
         end
-
-        if task_defn.args and type(task_defn.args) == 'table' then
-          for _, v in ipairs(task_defn.args) do
-            table.insert(full_cmd_list, v)
-          end
-        end
-
-        -- Clear task_defn.args so Overseer does not append orphaned arguments to nvim
-        task_defn.args = nil
-
-        local first_arg = full_cmd_list[1] or ''
-        local lua_expr = ''
-
-        if first_arg:match '^lua%s+' then
-          lua_expr = first_arg
-        else
-          local full_cmd_str = table.concat(full_cmd_list, ' ')
-          local escaped_cmd = full_cmd_str:gsub('\\', '\\\\'):gsub('"', '\\"')
-          lua_expr = string.format('lua os.execute("%s")', escaped_cmd)
-        end
-
-        task_defn.cmd = {
-          'nvim',
-          '--headless',
-          '-c',
-          lua_expr,
-          '-c',
-          'qall!',
-        }
-      end)
+      end
 
       require('utils.overseer').load_current_workspace_templates()
 

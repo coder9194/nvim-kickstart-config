@@ -77,40 +77,47 @@ function M.load_current_workspace_templates()
           name = template_name,
           builder = function(params)
             local overseer = require 'overseer'
-            local captured_defn = nil
+            local captured_defns = {}
             local original_new_task = overseer.new_task
 
-            -- Intercept overseer.new_task to capture task parameters and prevent direct execution
+            -- Intercept synchronous overseer.new_task calls so Overseer can manage the task directly
             ---@diagnostic disable-next-line: duplicate-set-field
             overseer.new_task = function(opts)
-              captured_defn = opts
+              table.insert(captured_defns, opts)
               return {
                 start = function() end,
               }
             end
 
-            local ok, err_msg = pcall(chunk, params)
+            local ok, result = pcall(chunk, params)
 
             -- Restore original overseer.new_task immediately
             overseer.new_task = original_new_task
 
-            if not ok then
-              require('utils.log').error(string.format('Error executing template script %s: %s', template_name, err_msg))
-              return {
-                cmd = { 'true' },
-                components = {},
-              }
-            end
-
-            -- Pass captured task definition back to Overseer so add_template_hook can process it
-            if captured_defn then
-              return captured_defn
-            end
-
-            return {
+            local noop_task = {
               cmd = { 'true' },
               components = {},
+              metadata = { _noop = true },
             }
+
+            if not ok then
+              require('utils.log').error(string.format('Error executing template script %s: %s', template_name, result))
+              return noop_task
+            end
+
+            if #captured_defns == 1 then
+              local defn = captured_defns[1]
+              defn.name = defn.name or template_name
+              return defn
+            elseif #captured_defns > 1 then
+              for _, defn in ipairs(captured_defns) do
+                original_new_task(defn):start()
+              end
+              return noop_task
+            end
+
+            -- Async scripts (e.g. vim.ui.select) create their own task later via overseer.new_task
+            return noop_task
           end,
         }
       else
@@ -120,6 +127,72 @@ function M.load_current_workspace_templates()
       require('utils.log').error(string.format('Could not find template file for module %s', template_relative_path))
     end
   end
+end
+
+function M.wrap_cmd_in_headless_nvim(opts)
+  if type(opts) ~= 'table' or not opts.cmd then
+    return opts
+  end
+
+  local raw_cmd = opts.cmd
+
+  -- Avoid double-wrapping tasks that are already wrapped (e.g. Task:clone())
+  if type(raw_cmd) == 'table' and raw_cmd[1] == 'nvim' and raw_cmd[2] == '--headless' then
+    return opts
+  end
+
+  local wrapped_opts = vim.tbl_extend('force', {}, opts)
+
+  -- Combine cmd and args into a single list
+  local full_cmd_list = {}
+
+  if type(raw_cmd) == 'string' then
+    table.insert(full_cmd_list, raw_cmd)
+  elseif type(raw_cmd) == 'table' then
+    for _, v in ipairs(raw_cmd) do
+      table.insert(full_cmd_list, v)
+    end
+  end
+
+  if wrapped_opts.args and type(wrapped_opts.args) == 'table' then
+    for _, v in ipairs(wrapped_opts.args) do
+      table.insert(full_cmd_list, v)
+    end
+  end
+
+  -- Preserve a readable task name before replacing cmd with nvim --headless
+  if not wrapped_opts.name then
+    if wrapped_opts.from_template and wrapped_opts.from_template.name then
+      wrapped_opts.name = wrapped_opts.from_template.name
+    else
+      wrapped_opts.name = table.concat(full_cmd_list, ' ')
+    end
+  end
+
+  -- Clear args so Overseer does not append orphaned arguments to nvim
+  wrapped_opts.args = nil
+
+  local first_arg = full_cmd_list[1] or ''
+  local lua_expr = ''
+
+  if first_arg:match '^lua%s+' then
+    lua_expr = first_arg
+  else
+    local full_cmd_str = table.concat(full_cmd_list, ' ')
+    local escaped_cmd = full_cmd_str:gsub('\\', '\\\\'):gsub('"', '\\"'):gsub('\n', '\\n')
+    lua_expr = string.format('lua local code = os.execute("%s"); if code ~= 0 then os.exit(code > 255 and math.floor(code / 256) or 1) end', escaped_cmd)
+  end
+
+  wrapped_opts.cmd = {
+    'nvim',
+    '--headless',
+    '-c',
+    lua_expr,
+    '-c',
+    'qall!',
+  }
+
+  return wrapped_opts
 end
 
 return M
