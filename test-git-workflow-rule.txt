@@ -1,0 +1,1 @@
+Temporary test file to verify automatic loading of remote ~/.gemini/config/rules/git-workflow.md.
